@@ -1,0 +1,20 @@
+name: drive_failure_prediction
+channels:
+  - defaults
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - polars
+      - pandas
+      - numpy
+      - matplotlib
+      - seaborn
+      - scikit-learn
+      - lightgbm
+      - xgboost
+      - catboost
+      - shap
+      - joblib
+      - optuna

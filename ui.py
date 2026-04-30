@@ -1,241 +1,286 @@
+import os
+import sys
+
+# Silence technical noise
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3' 
+os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
+
+# Suppress absl logs
+try:
+    import absl.logging
+    absl.logging.set_verbosity(absl.logging.ERROR)
+except ImportError:
+    pass
+
 import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 import plotly.express as px
 import joblib
-import os
+import json
 import polars as pl
+import time
+import requests
 from datetime import datetime
+import tensorflow as tf
+from streamlit_lottie import st_lottie
 
-# Import classes from the main system script
-from src.drive_failure_system import InferencePipeline, PipelineConfig
+# Import classes for module shim
+import src.drive_failure_system as dfs
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Page Configuration & Styling
+# 1. Page Configuration & Premium Styling
 # ──────────────────────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="AI Predictive Maintenance | YTA Initiative",
-    page_icon="🛡️",
+    page_title="ELITE Predictive Maintenance | YTA",
+    page_icon="💎",
     layout="wide",
-    initial_sidebar_state="expanded",
 )
 
-# Custom CSS for Premium Look (Corporate Blue & Modern Dark Accents)
 st.markdown("""
     <style>
-    .main {
-        background-color: #f8f9fa;
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap');
+    html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
+    .main { background-color: #0b0e14; color: #e0e0e0; }
+    .result-card {
+        padding: 30px;
+        border-radius: 20px;
+        background: #1a1c23;
+        border: 1px solid #30363d;
+        box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+        text-align: center;
     }
-    .stMetric {
-        background-color: #ffffff;
-        padding: 20px;
-        border-radius: 10px;
-        box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+    .glass-card {
+        background: rgba(26, 28, 35, 0.65);
+        backdrop-filter: blur(16px) saturate(180%);
+        -webkit-backdrop-filter: blur(16px) saturate(180%);
+        border-radius: 24px;
+        border: 1px solid rgba(255, 255, 255, 0.125);
+        padding: 40px;
+        text-align: center;
+        box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.37);
+        position: relative;
+        overflow: hidden;
     }
-    .reportview-container .main .block-container {
-        padding-top: 2rem;
+    .pulse-high {
+        animation: pulse-red 2s infinite;
     }
-    h1 {
-        color: #003366;
-        font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    @keyframes pulse-red {
+        0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7); }
+        70% { box-shadow: 0 0 0 20px rgba(239, 68, 68, 0); }
+        100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
     }
-    .stButton>button {
-        background-color: #003366;
-        color: white;
-        border-radius: 5px;
-        width: 100%;
-        height: 3em;
-        font-weight: bold;
+    .gauge-container {
+        position: relative;
+        width: 200px;
+        height: 200px;
+        margin: 0 auto;
     }
-    .stSidebar {
-        background-color: #001f3f;
-        color: white;
+    .gauge-bg { fill: none; stroke: #30363d; stroke-width: 12; }
+    .gauge-fill {
+        fill: none;
+        stroke-width: 12;
+        stroke-linecap: round;
+        transition: stroke-dasharray 1s ease-in-out;
+        transform: rotate(-90deg);
+        transform-origin: 50% 50%;
     }
-    .stSidebar [data-testid="stMarkdownContainer"] p {
-        color: white;
+    .tooltip {
+        position: relative;
+        display: inline-block;
+        cursor: help;
+        margin-left: 8px;
+        color: #58a6ff;
     }
-    .css-17l2puu {
-        color: white;
+    .tooltip .tooltiptext {
+        visibility: hidden;
+        width: 220px;
+        background-color: #1a1c23;
+        color: #fff;
+        text-align: center;
+        border-radius: 8px;
+        padding: 10px;
+        position: absolute;
+        z-index: 1;
+        bottom: 125%;
+        left: 50%;
+        margin-left: -110px;
+        opacity: 0;
+        transition: opacity 0.3s;
+        border: 1px solid #30363d;
+        font-size: 0.8em;
+        font-weight: normal;
+        line-height: 1.4;
     }
+    .tooltip:hover .tooltiptext {
+        visibility: visible;
+        opacity: 1;
+    }
+    .glow-low { box-shadow: 0 0 20px rgba(40, 167, 69, 0.3); border-color: #28a745 !important; }
+    .glow-med { box-shadow: 0 0 20px rgba(255, 193, 7, 0.3); border-color: #ffc107 !important; }
+    .glow-high { box-shadow: 0 0 30px rgba(220, 53, 69, 0.5); border-color: #dc3545 !important; }
+    .stMetric { background-color: #1a1c23; border: 1px solid #30363d; padding: 15px; border-radius: 12px; }
+    h1, h2, h3 { color: #58a6ff; font-weight: 800; }
     </style>
     """, unsafe_allow_html=True)
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Helper Functions
+# 2. Asset Loaders
 # ──────────────────────────────────────────────────────────────────────────────
+def load_lottieurl(url: str):
+    try:
+        r = requests.get(url, timeout=3)
+        return r.json() if r.status_code == 200 else None
+    except:
+        return None
+
+lottie_radar = load_lottieurl("https://assets10.lottiefiles.com/packages/lf20_m6cu9atn.json")
+
 @st.cache_resource
-def load_pipeline():
+def load_champion_assets():
     try:
-        model_path = os.path.join("models", "inference_pipeline.joblib")
-        if os.path.exists(model_path):
-            return joblib.load(model_path)
-        return None
-    except Exception as e:
-        st.error(f"Error loading model: {e}")
-        return None
+        # Module Fix: Redirect __main__ references
+        m = sys.modules['__main__']
+        m.InferencePipeline = dfs.InferencePipeline
+        m.PipelineConfig = dfs.PipelineConfig
+        m.FeatureEngineer = dfs.FeatureEngineer
+        m.FeatureSelector = dfs.FeatureSelector
+        m.DNNTrainer = dfs.DNNTrainer
+        m.Preprocessor = dfs.Preprocessor
+        m.EarlyWarningSystem = dfs.EarlyWarningSystem
 
-def create_gauge(prob):
-    fig = go.Figure(go.Indicator(
-        mode = "gauge+number",
-        value = prob * 100,
-        domain = {'x': [0, 1], 'y': [0, 1]},
-        title = {'text': "Failure Probability (%)", 'font': {'size': 24}},
-        gauge = {
-            'axis': {'range': [None, 100], 'tickwidth': 1, 'tickcolor': "darkblue"},
-            'bar': {'color': "#003366"},
-            'bgcolor': "white",
-            'borderwidth': 2,
-            'bordercolor': "gray",
-            'steps': [
-                {'range': [0, 40], 'color': '#28a745'},
-                {'range': [40, 70], 'color': '#ffc107'},
-                {'range': [70, 100], 'color': '#dc3545'}],
-            'threshold': {
-                'line': {'color': "black", 'width': 4},
-                'thickness': 0.75,
-                'value': 60}
-        }
-    ))
-    fig.update_layout(height=350, margin=dict(l=20, r=20, t=50, b=20))
-    return fig
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Header Section
-# ──────────────────────────────────────────────────────────────────────────────
-st.title("🛡️ AI-Powered Predictive Maintenance System")
-st.markdown("### **YTA Initiative | Official Enterprise Interface**")
-
-col1, col2, col3 = st.columns(3)
-with col1:
-    st.image("https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white", use_container_width=False)
-with col2:
-    st.image("https://img.shields.io/badge/TensorFlow-FF6F00?style=for-the-badge&logo=tensorflow&logoColor=white", use_container_width=False)
-with col3:
-    st.image("https://img.shields.io/badge/Scikit--learn-F7931E?style=for-the-badge&logo=scikit-learn&logoColor=white", use_container_width=False)
-
-st.divider()
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Sidebar: Single Prediction
-# ──────────────────────────────────────────────────────────────────────────────
-pipeline = load_pipeline()
-
-st.sidebar.header("🕹️ Single Drive Analysis")
-st.sidebar.info("Enter SMART attributes manually to assess a single drive.")
-
-# Dynamic inputs based on top features if available, otherwise defaults
-if pipeline:
-    features = pipeline.selector.top_features
-else:
-    features = ["smart_1_raw", "smart_5_raw", "smart_7_raw", "smart_187_raw", "smart_197_raw"]
-
-manual_input = {}
-for feat in features[:10]: # Limit to top 10 for UI clarity
-    manual_input[feat] = st.sidebar.number_input(f"{feat}", value=0.0)
-
-if st.sidebar.button("Predict Single Drive"):
-    if pipeline:
-        # Create a 1-row dataframe
-        input_df = pd.DataFrame([manual_input])
-        # Ensure all required features are present
-        for f in features:
-            if f not in input_df.columns:
-                input_df[f] = 0.0
-        input_df = input_df[features]
-        
-        prob = pipeline.trainer.predict_proba(input_df)[0]
-        
-        st.sidebar.divider()
-        st.sidebar.subheader("Result")
-        if prob > 0.6:
-            st.sidebar.error(f"CRITICAL: {prob*100:.1f}% Risk")
-        elif prob > 0.4:
-            st.sidebar.warning(f"CAUTION: {prob*100:.1f}% Risk")
+        with open("models/best_model_info.json", 'r') as f:
+            info = json.load(f)
+        scaler = joblib.load("models/scaler.joblib")
+        if info['champion_file'].endswith('.h5'):
+            model = tf.keras.models.load_model(f"models/{info['champion_file']}")
         else:
-            st.sidebar.success(f"HEALTHY: {prob*100:.1f}% Risk")
-            
-        st.plotly_chart(create_gauge(prob), use_container_width=True)
+            model = joblib.load(f"models/{info['champion_file']}")
+        return info, model, scaler
+    except Exception as e:
+        st.error(f"Error loading assets: {e}")
+        return None, None, None
+
+def render_premium_risk_card(prob, sn):
+    percent = prob * 100
+    if percent <= 20:
+        color = "#10b981"  # Emerald Green
+        status = "Rock Solid"
+        glow = "rgba(16, 185, 129, 0.5)"
+        cls = ""
+    elif percent <= 60:
+        color = "#f59e0b"  # Sunray Yellow
+        status = "Cautionary"
+        glow = "rgba(245, 158, 11, 0.5)"
+        cls = ""
     else:
-        st.sidebar.error("Model not found in models/ directory.")
+        color = "#ef4444"  # Vivid Crimson
+        status = "Investigate Immediately"
+        glow = "rgba(239, 68, 68, 0.5)"
+        cls = "pulse-high"
+    
+    # SVG math for circular progress
+    radius = 80
+    circumference = 2 * 3.14159 * radius
+    offset = circumference - (prob * circumference)
+    
+    html = f"""
+    <div class="glass-card {cls}" style="border-top: 4px solid {color};">
+        <div style="display: flex; align-items: center; justify-content: center; margin-bottom: 15px;">
+            <span style="color: {color}; font-weight: 800; font-size: 1.2em; text-transform: uppercase; letter-spacing: 2px;">Risk Analysis</span>
+            <div class="tooltip">ⓘ
+                <span class="tooltiptext">This score represents the probability of failure within the next 30 days based on your drive's temporal patterns.</span>
+            </div>
+        </div>
+        <div class="gauge-container">
+            <svg viewBox="0 0 200 200" width="200" height="200">
+                <circle class="gauge-bg" cx="100" cy="100" r="{radius}" />
+                <circle class="gauge-fill" cx="100" cy="100" r="{radius}" 
+                        style="stroke: {color}; stroke-dasharray: {circumference}; stroke-dashoffset: {offset}; 
+                               filter: drop-shadow(0 0 8px {glow});" />
+                <text x="50%" y="50%" text-anchor="middle" dy=".3em" 
+                      style="font-size: 2.5em; font-weight: 800; fill: #ffffff; font-family: 'Inter', sans-serif;">
+                    {percent:.1f}%
+                </text>
+            </svg>
+        </div>
+        <div style="margin-top: 20px;">
+            <p style="color: #8b949e; margin: 0; font-size: 0.9em;">Drive: {sn}</p>
+            <h3 style="color: {color}; margin: 5px 0 0 0; font-size: 1.4em;">Status: {status}</h3>
+        </div>
+    </div>
+    """
+    return html
+
+info, model, scaler = load_champion_assets()
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Main Section: Batch Prediction
+# 3. Sidebar - Elite Control
 # ──────────────────────────────────────────────────────────────────────────────
-st.header("📊 Batch Fleet Analysis")
-uploaded_file = st.file_uploader("Upload CSV fleet data for analysis", type=["csv"])
-
-if uploaded_file is not None:
-    try:
-        raw_df = pl.read_csv(uploaded_file)
-        
-        if pipeline:
-            with st.spinner("Analyzing fleet health..."):
-                results = pipeline.score(raw_df)
-            
-            # Metrics
-            total_drives = results['serial_number'].nunique()
-            alerts = results['alert'].sum()
-            avg_risk = results['failure_prob'].mean()
-            
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Total Drives Processed", total_drives)
-            m2.metric("Critical Alerts Found", int(alerts), delta=f"{alerts/total_drives*100:.1f}%", delta_color="inverse")
-            m3.metric("Average Fleet Risk", f"{avg_risk*100:.1f}%")
-            
-            # Visuals
-            v1, v2 = st.columns([2, 1])
-            
-            with v1:
-                st.subheader("At-Risk Drive List")
-                # Highlight critical in red
-                def highlight_risk(s):
-                    return ['background-color: #ffcccc' if v > 0.6 else '' for v in s]
-                
-                display_df = results.sort_values("failure_prob", ascending=False).head(50)
-                st.dataframe(display_df.style.apply(highlight_risk, subset=['failure_prob']), use_container_width=True)
-                
-            with v2:
-                st.subheader("Health Distribution")
-                health_counts = pd.Series([
-                    "Healthy" if p < 0.4 else "Warning" if p < 0.7 else "Critical" 
-                    for p in results['failure_prob']
-                ]).value_counts()
-                
-                fig_pie = px.pie(
-                    values=health_counts.values, 
-                    names=health_counts.index,
-                    color=health_counts.index,
-                    color_discrete_map={'Healthy':'#28a745', 'Warning':'#ffc107', 'Critical':'#dc3545'}
-                )
-                st.plotly_chart(fig_pie, use_container_width=True)
-            
-            # Download
-            csv = results.to_csv(index=False).encode('utf-8')
-            st.download_button(
-                label="📥 Download Full Prediction Report",
-                data=csv,
-                file_name=f"YTA_Prediction_Report_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
-                mime='text/csv',
-            )
-            
+st.sidebar.title("💎 ELITE HUB")
+if info:
+    st.sidebar.success(f"Champion: {info['champion_model_name']}")
+    input_data = {}
+    for feat in info['features'][:6]:
+        input_data[feat] = st.sidebar.number_input(f"{feat}", value=100.0)
+    if st.sidebar.button("Run Diagnostic"):
+        with st.sidebar:
+            if lottie_radar: st_lottie(lottie_radar, height=100)
+            else: st.spinner("Analyzing...")
+            time.sleep(1)
+        # Sequence logic
+        if info['window_size'] > 1:
+            seq = np.repeat(np.array([list(input_data.values()) + [0.0]*(len(info['features'])-6)]), info['window_size'], axis=0)
+            seq_scaled = scaler.transform(seq).reshape(1, info['window_size'], -1)
+            prob = model.predict(seq_scaled, verbose=0)[0][0]
         else:
-            st.error("Inference Pipeline artifact missing. Please run the training pipeline first.")
-            
+            arr = np.array([list(input_data.values()) + [0.0]*(len(info['features'])-6)])
+            arr_scaled = scaler.transform(arr)
+            prob = model.predict_proba(arr_scaled)[0][1]
+        st.sidebar.metric("Risk Score", f"{prob*100:.1f}%")
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 4. Main Batch Analysis
+# ──────────────────────────────────────────────────────────────────────────────
+st.title("🛡️ Predictive Maintenance Intelligence")
+uploaded_file = st.file_uploader("Drop Fleet SMART Logs (.csv)", type=["csv"])
+
+if uploaded_file and info:
+    try:
+        df = pl.read_csv(uploaded_file)
+        with st.status("🧠 Analyzing SMART attributes with Champion Model...", expanded=False) as status:
+            if info['window_size'] > 1:
+                X_list, sns = [], []
+                for sn, group in df.group_by("serial_number"):
+                    if group.height >= info['window_size']:
+                        data = scaler.transform(group.tail(info['window_size']).select(info['features']).to_numpy())
+                        X_list.append(data)
+                        sns.append(sn)
+                results = pd.DataFrame({"serial_number": sns, "failure_prob": model.predict(np.array(X_list), verbose=0).flatten()}) if X_list else pd.DataFrame()
+            else:
+                X = scaler.transform(df.select(info['features']).to_numpy())
+                results = pd.DataFrame({"serial_number": df["serial_number"], "failure_prob": model.predict_proba(X)[:, 1]})
+            status.update(label="Analysis Complete", state="complete")
+
+        if not results.empty:
+            top_drive = results.sort_values("failure_prob", ascending=False).iloc[0]
+            risk_val = top_drive['failure_prob']
+            if risk_val <= 0.2: cls, msg, emoji = "low", "✅ System Healthy", "🌟"
+            elif risk_val <= 0.6: cls, msg, emoji = "med", "⚠️ Precaution Advised", "🟡"
+            else: cls, msg, emoji = "high", "🚨 CRITICAL ALERT", "🔥"
+
+            c1, c2 = st.columns([1.5, 2])
+            with c1:
+                st.markdown(render_premium_risk_card(risk_val, top_drive['serial_number']), unsafe_allow_html=True)
+            with c2:
+                st.markdown(f"<div style='padding-top:40px;'><h1 style='font-size:3.5em; line-height:1.1;'>{msg}</h1><p style='font-size:1.2em; color:#8b949e;'>Elite AI Pipeline has identified potential anomalies in the drive's temporal behavior.</p></div>", unsafe_allow_html=True)
+                if risk_val > 0.6: st.error("⚠️ CRITICAL: Immediate replacement recommended to prevent data loss.")
+                elif risk_val < 0.2: st.balloons()
+
+            st.dataframe(results.sort_values("failure_prob", ascending=False), use_container_width=True)
+
     except Exception as e:
-        st.error(f"Error processing file: {e}")
+        st.error(f"Error: {e}")
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Branding & Help
-# ──────────────────────────────────────────────────────────────────────────────
-st.divider()
-with st.expander("📖 How it Works"):
-    st.write("""
-    This system uses a **Sophisticated Deep Neural Network** to predict drive failures 14 days in advance.
-    - **Step 1**: Raw SMART data is uploaded or entered.
-    - **Step 2**: The AI cleans and normalizes the data, handling missing values automatically.
-    - **Step 3**: A 3-layer TensorFlow model assesses patterns associated with failing drives.
-    - **Step 4**: High-risk drives are flagged with an 'Alert' for immediate maintenance.
-    """)
-
-st.markdown("<br><center><p style='color: grey;'>© 2026 YTA Initiative | Advanced Predictive Maintenance Division</p></center>", unsafe_allow_html=True)
+st.markdown("<br><center><p style='color: grey;'>💎 YTA Elite Intelligence Hub</p></center>", unsafe_allow_html=True)

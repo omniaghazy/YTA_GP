@@ -11,11 +11,21 @@ Requirements:
 """
 
 import os
+# Silence TensorFlow C++ logs and oneDNN messages
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3' 
+os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
+
 import glob
 import time
 import logging
 import datetime
 import warnings
+
+# Filter out verbose warnings from libraries
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+warnings.filterwarnings("ignore", message="Determining the column names of a LazyFrame")
+warnings.filterwarnings("ignore", message=".*is_in.*is ambiguous")
+
 import joblib
 from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Optional
@@ -122,7 +132,8 @@ class DataLoader:
             raise FileNotFoundError(f"Data file '{self.cfg.cleaned_csv}' not found. Run dummy data generator first.")
         
         lf         = pl.scan_csv(self.cfg.cleaned_csv)
-        smart_cols = [c for c in lf.columns if c.startswith("smart_")]
+        # Use collect_schema() to avoid PerformanceWarning
+        smart_cols = [c for c in lf.collect_schema().names() if c.startswith("smart_")]
 
         df = lf.with_columns(
             pl.col("date").str.to_date("%Y-%m-%d"),
@@ -152,7 +163,7 @@ class Preprocessor:
     def create_target(self, df: pl.DataFrame) -> pl.DataFrame:
         h = self.cfg.prediction_horizon
         df = df.with_columns(
-            pl.col("failure").reverse().rolling_max(window_size=h, min_periods=1).reverse().over("serial_number").fill_null(0).cast(pl.Int8).alias("target_14d")
+            pl.col("failure").reverse().rolling_max(window_size=h, min_samples=1).reverse().over("serial_number").fill_null(0).cast(pl.Int8).alias("target_14d")
         )
         return df
 
@@ -164,8 +175,9 @@ class Preprocessor:
         n_healthy_sample = min(n_failed * self.cfg.healthy_drive_multiplier, healthy_serials.height)
         sampled_healthy  = healthy_serials.sample(n=n_healthy_sample, seed=self.cfg.seed)
 
-        selected = pl.concat([failed_serials, sampled_healthy])
-        df = df.filter(pl.col("serial_number").is_in(selected["serial_number"]))
+        selected         = pl.concat([failed_serials, sampled_healthy])
+        selected_list    = selected["serial_number"].to_list()
+        df = df.filter(pl.col("serial_number").is_in(selected_list))
         log.info(f"Downsampled: {n_failed} failed + {n_healthy_sample} healthy drives")
         return self.impute_and_clip(df)
 
@@ -214,8 +226,8 @@ class FeatureEngineer:
         for col in smart_cols:
             for w in self.cfg.rolling_windows:
                 exprs += [
-                    pl.col(col).rolling_mean(w, min_periods=1).over("serial_number").alias(f"{col}_roll{w}_mean"),
-                    pl.col(col).rolling_std(w,  min_periods=2).over("serial_number").alias(f"{col}_roll{w}_std"),
+                    pl.col(col).rolling_mean(w, min_samples=1).over("serial_number").alias(f"{col}_roll{w}_mean"),
+                    pl.col(col).rolling_std(w,  min_samples=2).over("serial_number").alias(f"{col}_roll{w}_std"),
                 ]
             # Delta
             exprs.append((pl.col(col) - pl.col(col).shift(7).over("serial_number")).alias(f"{col}_delta7"))
@@ -306,6 +318,38 @@ class DNNTrainer:
 # ──────────────────────────────────────────────────────────────────────────────
 # 7.  Evaluator & Others
 # ──────────────────────────────────────────────────────────────────────────────
+class InferencePipeline:
+    def __init__(self, cfg, feat_eng, selector, trainer, preprocessor, ews):
+        self.cfg = cfg
+        self.feat_eng = feat_eng
+        self.selector = selector
+        self.trainer = trainer
+        self.preprocessor = preprocessor
+        self.ews = ews
+
+    def score(self, raw_df: pl.DataFrame) -> pd.DataFrame:
+        """End-to-end scoring for new daily data."""
+        # 1. Feature Engineering
+        df_feat = self.feat_eng.run(raw_df)
+
+        # 2. Feature Selection (Top-N)
+        X = df_feat.select(self.selector.top_features).to_pandas().astype("float32")
+
+        # 3. Predict Proba
+        proba = self.trainer.predict_proba(X)
+
+        # 4. Metadata & Alerts
+        meta = df_feat.select(["serial_number", "date"]).to_pandas()
+        result = meta.copy()
+        result["failure_prob"] = proba
+        
+        # 5. Early Warning Alerts
+        result = self.ews.generate_alerts(result)
+        return result
+
+    def save(self):
+        joblib.dump(self, os.path.join(self.cfg.artifacts_dir, "inference_pipeline.joblib"))
+
 class Evaluator:
     def __init__(self, cfg: PipelineConfig):
         self.cfg = cfg
@@ -343,17 +387,6 @@ class EarlyWarningSystem:
         df["alert"] = df["failure_prob"] >= self.cfg.alert_threshold
         return df
 
-class InferencePipeline:
-    def __init__(self, cfg, feat_eng, selector, trainer, preprocessor, ews):
-        self.cfg = cfg
-        self.feat_eng = feat_eng
-        self.selector = selector
-        self.trainer = trainer
-        self.preprocessor = preprocessor
-        self.ews = ews
-
-    def save(self):
-        joblib.dump(self, os.path.join(self.cfg.artifacts_dir, "inference_pipeline.joblib"))
 
 class DriveFailurePipeline:
     def __init__(self, cfg=None):

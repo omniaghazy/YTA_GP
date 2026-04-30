@@ -89,3 +89,8 @@ import joblib
 pipeline = joblib.load("models/final_pipeline.joblib")
 predictions = pipeline.predict_proba(new_data)
 ```
+
+---
+
+## 6. Progress Tracking (NEW)
+The system now automatically logs evaluation metrics to **`metrics_history.csv`** every time a pipeline run completes. This allows you to track model performance improvements over time and compare different experiment results easily.

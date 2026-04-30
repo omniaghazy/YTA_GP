@@ -2,7 +2,7 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 
-def generate_dummy_data(output_path="seagate_cleaned_cols.csv", num_drives=20, days=100):
+def generate_dummy_data(output_path="seagate_cleaned_cols.csv", num_drives=200, days=120):
     start_date = datetime(2025, 9, 1)
     data = []
     
@@ -15,7 +15,8 @@ def generate_dummy_data(output_path="seagate_cleaned_cols.csv", num_drives=20, d
     for i in range(num_drives):
         sn = f"SN_{i:03d}"
         model = "ST_MODEL"
-        failure_day = np.random.randint(20, days) if i < 5 else None # 5 failures
+        failure_day = np.random.randint(10, days) if i % 4 == 0 else None 
+        # Spread failures across the whole range to ensure Val/Test sets have samples
         
         for d in range(days):
             current_date = start_date + timedelta(days=d)

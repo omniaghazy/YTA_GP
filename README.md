@@ -16,21 +16,25 @@ This project implements an **Elite Stacking Ensemble** to predict hard drive fai
 ### 🚀 Key Features
 - **High-Performance Processing**: Built with **Polars** for memory-safe handling of 10M+ rows.
 - **Advanced Feature Engineering**: Time-aware rolling metrics, lag features, and SMART trend analysis.
-- **Robust Model Architecture**: A multi-level stacking ensemble combining LightGBM, XGBoost, and CatBoost.
+- **Robust Model Architecture**:
+  - **Core**: Python 3.11+, Polars, Pandas, Scikit-Learn
+  - **Models**: LightGBM, XGBoost, CatBoost, **PyTorch (Deep Learning)**
+  - **Experiment Tracking**: Custom Metrics History, **Optuna (HPO)**
 - **Deployment Ready**: Modular codebase designed for seamless integration into enterprise monitoring pipelines.
 
 ---
 
-## 🧠 The Stacking Ensemble Approach
-Our system uses a **leak-free, time-ordered Stacking Ensemble** to achieve superior precision-recall performance.
+## 🧠 Hybrid Stacking Architecture
+The system uses a 2-layer stacking ensemble:
 
-1. **Level-1 Base Models**:
-   - **LightGBM (UnderBagging)**: An ensemble of 5 LightGBM models trained on different negative samples to handle extreme class imbalance.
-   - **XGBoost**: A secondary gradient booster focused on complex non-linear interactions.
-   - **CatBoost**: Optimized for categorical stability and robust generalization.
-2. **Level-2 Meta-Model**:
-   - A **Meta-LightGBM** that learns to weight the predictions of the base models. 
-   - **Training Protocol**: Uses Time-Series Out-of-Fold (OOF) cross-validation to ensure the meta-model never sees "future" data during training.
+1.  **Level 1 (Base Models)**: 
+    *   **LightGBM UnderBagging**: 5 bags to handle class imbalance.
+    *   **XGBoost**: Captures complex non-linearities.
+    *   **CatBoost**: Handles categorical structures and prevents overfitting.
+    *   **Tabular Deep Learning (MLP)**: A PyTorch-based neural network for high-dimensional feature interaction.
+2.  **Level 2 (Meta-Model)**: A LightGBM classifier trained on leak-free Out-of-Fold (OOF) predictions.
+
+**Training Protocol**: Uses Time-Series Out-of-Fold (OOF) cross-validation to ensure the meta-model never sees "future" data during training.
 
 ---
 
